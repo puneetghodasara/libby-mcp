@@ -9,6 +9,7 @@ refreshed, so it is refreshed on use and saved to a local file.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import time
@@ -67,39 +68,62 @@ class Account:
         """Start linking (a setup code for the user), or finish a link the user has confirmed.
 
         The new identity waits in the file as `pending` until Libby shows cards on it, so an
-        existing link keeps working until the new one is complete.
+        existing link keeps working until the new one is complete. Every account call also tries
+        to finish a pending link (_sync), so the user's next question completes it too.
         """
         pending = self._read().get("pending")
         if pending:
-            cards = await self._finish_link(pending)
+            cards, status = await self._finish_link(pending)
             if cards:
                 return LinkResult(linked=True, cards=cards)
-            pending = self._read().get("pending")
         else:
             data = await self._request("POST", "/chip", params={"client": "dewey"}, bearer=None)
             pending = {"identity": data["identity"], "chip": data.get("chip")}
             self._write(pending=pending)
-        data = await self._request("GET", "/chip/clone/code", bearer=pending["identity"])
-        code = str(data.get("code") or "")
+            status = await self._request("GET", "/chip/clone/code", bearer=pending["identity"])
+        code = str(status.get("code") or "")
         if not code:
-            raise AccountError(f"Libby gave no setup code ({data.get('result')}).")
-        expiry = data.get("expiry")
+            raise AccountError(f"Libby gave no setup code ({status.get('result')}).")
+        expiry = status.get("expiry")
         left = max(0, int(expiry - time.time())) if isinstance(expiry, int | float) else None
         return LinkResult(linked=False, code=code, expires_in_seconds=left, next_step=LINK_STEPS)
 
-    async def _finish_link(self, pending: dict[str, Any]) -> list[Card]:
-        """Refresh the pending identity; if the user's phone linked it, make it the account's."""
+    async def _finish_link(self, pending: dict[str, Any]) -> tuple[list[Card], dict[str, Any]]:
+        """If the user's phone took the pending identity's code, make that identity the account's.
+
+        Returns the cards (empty while not linked) and Libby's state of the code: `retained` (not
+        entered yet; the same code), `regenerated` (expired; a new one) or `fulfilled` (entered),
+        which carries a `blessing` that copies the account onto this identity (POST /chip/clone).
+        """
         data = await self._request("POST", "/chip", params={"client": "dewey"}, bearer=pending["identity"])
         fresh = {"identity": data["identity"], "chip": data.get("chip")}
+        self._write(pending=fresh)
         sync = await self._request("GET", "/chip/sync", bearer=fresh["identity"])
+        status: dict[str, Any] = {}
         if not sync.get("cards"):
+            status = await self._request(
+                "GET", "/chip/clone/code", bearer=fresh["identity"], params={"role": "pointer"}
+            )
+            if status.get("result") != "fulfilled":
+                return [], status
+            if status.get("blessing"):
+                await self._request(
+                    "POST", "/chip/clone", bearer=fresh["identity"], json={"blessing": status["blessing"]}
+                )
+            data = await self._request("POST", "/chip", params={"client": "dewey"}, bearer=fresh["identity"])
+            fresh = {"identity": data["identity"], "chip": data.get("chip")}
             self._write(pending=fresh)
-            return []
+            sync = await self._request("GET", "/chip/sync", bearer=fresh["identity"])
+            if not sync.get("cards"):
+                raise AccountError(
+                    "Libby confirmed the setup code but the account's cards didn't arrive. "
+                    "Call connect_account to try again with a new code."
+                )
         self._token, self._chip = fresh["identity"], fresh["chip"]
         self._refreshed = True
         self._write(identity=self._token, chip=self._chip, pending=None)
         self._cards = await self._to_cards(sync["cards"])
-        return self._cards
+        return self._cards, status
 
     async def cards(self, *, refresh: bool = False) -> list[Card]:
         """Linked library cards; an empty list when no account is linked."""
@@ -293,6 +317,10 @@ class Account:
         raise AccountError(f"Pass `library` as one of the linked libraries: {keys}.")
 
     async def _sync(self) -> dict[str, Any]:
+        pending = self._read().get("pending")
+        if pending:  # the user may have entered the code and gone straight to their question
+            with contextlib.suppress(AccountError):
+                await self._finish_link(pending)
         if not self._load_token():
             self._cards = []
             raise NotConnected

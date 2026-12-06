@@ -135,6 +135,41 @@ async def test_connect_gives_a_code_then_links_once_the_phone_entered_it(setup):
     assert not error and body["loans"][0]["title"] == "Sapiens"
 
 
+async def test_any_account_call_finishes_a_pending_link(setup):
+    linked = {"done": False}
+    server, _, path = setup(routes(**linking(linked)))
+    await call(server, "connect_account")
+
+    linked["done"] = True  # the user entered the code, then asked about their loans
+    error, body = await call(server, "get_account")
+    assert not error and body["loans"][0]["title"] == "Sapiens"
+    assert "pending" not in json.loads(path.read_text())
+
+
+async def test_a_fulfilled_code_copies_the_account_with_its_blessing(setup):
+    state = {"blessed": False, "entered": False}
+
+    def code(request: httpx.Request) -> dict:
+        if state["entered"]:
+            return {"result": "fulfilled", "blessing": "jwt"}
+        return {"result": "regenerated", "code": "58437037", "expiry": time.time() + 60}
+
+    def clone(request: httpx.Request) -> dict:
+        assert json.loads(request.content) == {"blessing": "jwt"}
+        state["blessed"] = True
+        return {"result": "cloned"}
+
+    def sync(request: httpx.Request) -> dict:
+        return SYNC if state["blessed"] else {"result": "synchronized", "cards": []}
+
+    server, _, path = setup(routes(**{"GET /chip/clone/code": code, "POST /chip/clone": clone, "GET /chip/sync": sync}))
+    await call(server, "connect_account")
+    state["entered"] = True
+    error, body = await call(server, "connect_account")
+    assert not error and body["linked"] and body["cards"]
+    assert json.loads(path.read_text())["identity"]
+
+
 async def test_a_link_in_progress_keeps_the_current_account(setup):
     linked = {"done": False}
     server, _, path = setup(routes(**linking(linked)), token="old")
