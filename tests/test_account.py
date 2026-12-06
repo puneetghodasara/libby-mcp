@@ -1,4 +1,5 @@
 import json
+import time
 from typing import Any
 
 import httpx
@@ -96,25 +97,58 @@ async def call(server, tool: str, **args: Any) -> tuple[bool, Any]:
     return result.is_error, body
 
 
-async def test_connect_links_account_and_saves_token(setup):
-    server, calls, path = setup(routes())
-    error, body = await call(server, "connect_account", code="1234 5678")
+def linking(linked: dict[str, bool]):
+    """Libby's side of a link: a code for the new identity; its sync shows cards once the phone entered it."""
 
-    assert not error
-    assert [(c["id"], c["library"]) for c in body["result"]] == [("111", "spl"), ("222", "burnaby")]
-    clone = next(c for c in calls if c.url.path == "/chip/clone/code")
-    assert clone.content == b"code=12345678" and clone.headers["Authorization"] == "Bearer new+"
-    assert json.loads(path.read_text()) == {"identity": "new++", "chip": "c1"}
+    def code(request: httpx.Request) -> dict:
+        return {"result": "regenerated", "code": "58437037", "expiry": time.time() + 60}
+
+    def sync(request: httpx.Request) -> dict:
+        return SYNC if linked["done"] else {"result": "synchronized", "cards": [], "loans": [], "holds": []}
+
+    return {"GET /chip/clone/code": code, "GET /chip/sync": sync}
+
+
+async def test_connect_gives_a_code_then_links_once_the_phone_entered_it(setup):
+    linked = {"done": False}
+    server, calls, path = setup(routes(**linking(linked)))
+
+    error, body = await call(server, "connect_account")
+    assert not error and not body["linked"] and body["code"] == "58437037"
+    assert 0 < body["expires_in_seconds"] <= 60 and "Copy To Another Device" in body["next_step"]
+    get_code = next(c for c in calls if c.url.path == "/chip/clone/code")
+    assert get_code.method == "GET" and get_code.headers["Authorization"] == "Bearer new+"
+    assert json.loads(path.read_text()) == {"pending": {"identity": "new+", "chip": "c1"}}
+
+    error, body = await call(server, "connect_account")  # not entered yet: a new code, same pending identity
+    assert not error and not body["linked"] and body["code"]
+    assert json.loads(path.read_text()) == {"pending": {"identity": "new++", "chip": "c1"}}
+
+    linked["done"] = True
+    error, body = await call(server, "connect_account")
+    assert not error and body["linked"]
+    assert [(c["id"], c["library"]) for c in body["cards"]] == [("111", "spl"), ("222", "burnaby")]
+    assert json.loads(path.read_text()) == {"identity": "new+++", "chip": "c1"}
     assert path.stat().st_mode & 0o777 == 0o600
 
+    error, body = await call(server, "get_account")
+    assert not error and body["loans"][0]["title"] == "Sapiens"
 
-async def test_connect_rejects_bad_and_expired_codes(setup):
-    server, _, _ = setup(routes(**{"POST /chip/clone/code": (404, {"result": "not_found"})}))
 
-    error, body = await call(server, "connect_account", code="123")
-    assert error and "8 digits" in body
-    error, body = await call(server, "connect_account", code="12345678")
-    assert error and "didn't accept the setup code" in body and "not_found" in body
+async def test_a_link_in_progress_keeps_the_current_account(setup):
+    linked = {"done": False}
+    server, _, path = setup(routes(**linking(linked)), token="old")
+
+    error, body = await call(server, "connect_account")
+    assert not error and body["code"]
+    saved = json.loads(path.read_text())
+    assert saved["identity"] == "old" and saved["pending"] == {"identity": "new+", "chip": "c1"}
+
+
+async def test_no_code_from_libby_is_an_error(setup):
+    server, _, _ = setup(routes(**{"GET /chip/clone/code": {"result": "denied"}}))
+    error, body = await call(server, "connect_account")
+    assert error and "no setup code" in body and "denied" in body
 
 
 async def test_not_connected_asks_for_a_setup_code(setup):
@@ -122,7 +156,7 @@ async def test_not_connected_asks_for_a_setup_code(setup):
     assert "Copy To Another Device" in server.instructions
 
     error, body = await call(server, "get_account")
-    assert error and "Copy To Another Device" in body and "connect_account" in body
+    assert error and "setup code" in body and "connect_account" in body
 
 
 async def test_saved_token_is_refreshed_before_use(setup):

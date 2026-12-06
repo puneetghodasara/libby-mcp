@@ -23,9 +23,9 @@ from .models import (
     AccountSummary,
     Availability,
     AvailabilityResult,
-    Card,
     HistoryResult,
     Library,
+    LinkResult,
     MediaType,
     SearchResult,
     Sort,
@@ -47,8 +47,9 @@ look them up with find_libraries, confirm the match, then pass the keys in `libr
 """
 
 ACCOUNT = """\
-Account tools act on the user's own Libby account and need a one-time link: ask the user for an
-8-digit setup code (Libby menu > 'Copy To Another Device') and call connect_account. Confirm with the
+Account tools act on the user's own Libby account and need a one-time link: call connect_account,
+show the user the setup code it returns (they enter it in their Libby app under menu >
+'Copy To Another Device'), then call connect_account again once they're done. Confirm with the
 user before borrowing, returning, renewing or changing holds. Use the title_id the chosen library
 owns (from search_titles availability), since editions differ between libraries.
 """
@@ -228,12 +229,16 @@ def create_server(
 
 def _add_account_tools(server: MCPServer, catalog: Catalog, account: Account, *, read_only: bool) -> None:
     @server.tool(annotations=WRITE)
-    async def connect_account(
-        code: Annotated[str, Field(description="8-digit setup code from Libby's 'Copy To Another Device'.")],
-    ) -> list[Card]:
-        """Link the user's Libby account with a one-time setup code. Returns the linked library cards."""
+    async def connect_account() -> LinkResult:
+        """Link the user's Libby account, in two calls.
+
+        The first call returns a setup code: show it to the user right away (it expires in about a
+        minute); they enter it in the Libby app on a signed-in phone under menu > 'Copy To Another
+        Device'. Call again once they're done: that returns the linked library cards, or a new code
+        if the link didn't happen yet.
+        """
         try:
-            return await account.connect(code)
+            return await account.connect()
         except AccountError as exc:
             raise ToolError(str(exc)) from exc
 

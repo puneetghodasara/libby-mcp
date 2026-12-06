@@ -31,7 +31,7 @@ own `title_id`.
 
 | Tool | What it does |
 |---|---|
-| `connect_account` | Link your account with an 8-digit setup code (Libby menu > **Copy To Another Device**). |
+| `connect_account` | Link your account in two calls: the first returns an 8-digit setup code, which you enter in the Libby app on a signed-in phone (menu > **Copy To Another Device**) within about a minute; the second finishes the link (or gives a new code). Libby now has the new device show the code, so codes from the phone no longer work. |
 | `get_account` | Your library cards, loans (due and renewal dates) and holds (queue position, estimated wait). |
 | `get_history` | Everything you have borrowed in Libby, most recent first, as data: borrow count and dates, status (on loan, on hold, returned), time spent, sessions, reading-position marker (and ebook chapter), audiobook length, share actually heard, marker gap and pace (to spot skipping), BISAC categories, ISBNs, and your other Libby tags such as "Finished". |
 | `place_hold` / `cancel_hold` | Place or cancel a hold. |
@@ -45,7 +45,8 @@ default to your cards' libraries. Set `LIBBY_READ_ONLY=true` to hide the write t
 to the agent. Tokens expire after 7 days unless used, and the server refreshes them on use. In temporary
 environments such as cloud sessions, the file disappears with the container, so link again each session.
 
-The account tools were checked against a real linked account (linking, cards, loans, holds, history);
+The account tools were checked against a real linked account (cards, loans, holds, history; linking in
+Libby's current direction is tested against mocked responses and a live request for a code);
 write tools are tested against mocked responses only.
 
 ## Setup

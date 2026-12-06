@@ -1,7 +1,9 @@
 """Client for the Libby account API: link a device, then read and change loans and holds.
 
-Linking uses Libby's "Copy To Another Device" setup code. The resulting token expires
-after 7 days unless refreshed, so it is refreshed on use and saved to a local file.
+Linking uses Libby's setup code, in Libby's current direction: this client (the new device) gets
+a code from Libby, the user enters it on a phone already signed in (menu > Copy To Another Device),
+and the client's identity then carries the account's cards. The token expires after 7 days unless
+refreshed, so it is refreshed on use and saved to a local file.
 """
 
 from __future__ import annotations
@@ -9,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import re
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -18,20 +20,23 @@ from urllib.parse import quote
 import httpx
 
 from .catalog import SHARE_URL, Catalog, CatalogError
-from .models import AccountSummary, Card, Category, HistoryItem, HistoryResult, Hold, Loan
+from .models import AccountSummary, Card, Category, HistoryItem, HistoryResult, Hold, LinkResult, Loan
 
 SENTRY_URL = "https://sentry.libbyapp.com"
 VANDAL_URL = "https://vandal.libbyapp.com"  # Libby's tags, including its automatic borrowing history
-_CODE = re.compile(r"^\d{8}$")
 DEFAULT_LOAN_DAYS = 14  # when a card has no preference
 PROGRESS_CONCURRENCY = 4  # parallel reading-progress lookups
 SAME_BORROW_SECONDS = 86_400  # a tag date within a day of a known borrow is that borrow
 LOAN_WINDOW_SECONDS = 21 * 86_400  # longest Libby loan: a title tagged during a loan belongs to that borrow
 
-CONNECT_HINT = (
-    "Ask the user for a Libby setup code: in the Libby app, open the menu and choose "
-    "'Copy To Another Device' to show an 8-digit code, then call connect_account with it."
+CONNECT_HINT = "Call connect_account to get a setup code for the user to enter in their Libby app."
+LINK_STEPS = (
+    "Show the user this code now; it expires in about a minute. In the Libby app on a phone or "
+    "tablet that is signed in, open the menu, choose 'Copy To Another Device' and enter the code. "
+    "When Libby says it's done, call connect_account again to finish. If the code expired first, "
+    "that call returns a new one."
 )
+_OWN = object()  # _request's default bearer: the account's own token
 
 
 class AccountError(Exception):
@@ -58,22 +63,43 @@ class Account:
         self._refreshed = False
         self._cards: list[Card] | None = None
 
-    async def connect(self, code: str) -> list[Card]:
-        code = code.strip().replace(" ", "").replace("-", "")
-        if not _CODE.match(code):
-            raise AccountError("A Libby setup code is 8 digits.")
-        await self._refresh_token(new=True)
-        try:
-            await self._request("POST", "/chip/clone/code", data={"code": code})
-        except AccountError as exc:
-            raise AccountError(
-                f"Libby didn't accept the setup code ({exc}); codes expire quickly. {CONNECT_HINT}"
-            ) from exc
-        await self._refresh_token(keep_identity=False)  # linking may switch identity
-        cards = await self.cards(refresh=True)
-        if not cards:
-            raise NotConnected
-        return cards
+    async def connect(self) -> LinkResult:
+        """Start linking (a setup code for the user), or finish a link the user has confirmed.
+
+        The new identity waits in the file as `pending` until Libby shows cards on it, so an
+        existing link keeps working until the new one is complete.
+        """
+        pending = self._read().get("pending")
+        if pending:
+            cards = await self._finish_link(pending)
+            if cards:
+                return LinkResult(linked=True, cards=cards)
+            pending = self._read().get("pending")
+        else:
+            data = await self._request("POST", "/chip", params={"client": "dewey"}, bearer=None)
+            pending = {"identity": data["identity"], "chip": data.get("chip")}
+            self._write(pending=pending)
+        data = await self._request("GET", "/chip/clone/code", bearer=pending["identity"])
+        code = str(data.get("code") or "")
+        if not code:
+            raise AccountError(f"Libby gave no setup code ({data.get('result')}).")
+        expiry = data.get("expiry")
+        left = max(0, int(expiry - time.time())) if isinstance(expiry, int | float) else None
+        return LinkResult(linked=False, code=code, expires_in_seconds=left, next_step=LINK_STEPS)
+
+    async def _finish_link(self, pending: dict[str, Any]) -> list[Card]:
+        """Refresh the pending identity; if the user's phone linked it, make it the account's."""
+        data = await self._request("POST", "/chip", params={"client": "dewey"}, bearer=pending["identity"])
+        fresh = {"identity": data["identity"], "chip": data.get("chip")}
+        sync = await self._request("GET", "/chip/sync", bearer=fresh["identity"])
+        if not sync.get("cards"):
+            self._write(pending=fresh)
+            return []
+        self._token, self._chip = fresh["identity"], fresh["chip"]
+        self._refreshed = True
+        self._write(identity=self._token, chip=self._chip, pending=None)
+        self._cards = await self._to_cards(sync["cards"])
+        return self._cards
 
     async def cards(self, *, refresh: bool = False) -> list[Card]:
         """Linked library cards; an empty list when no account is linked."""
@@ -321,26 +347,46 @@ class Account:
             self._cards = []
             raise NotConnected
 
+    def _read(self) -> dict[str, Any]:
+        if not (self._path and self._path.is_file()):
+            return {}
+        try:
+            saved = json.loads(self._path.read_text())
+        except (OSError, ValueError):
+            return {}
+        return saved if isinstance(saved, dict) else {}
+
+    def _write(self, **changes: Any) -> None:
+        """Update the file: `identity` and `chip` (the account), `pending` (a link in progress; None drops it)."""
+        if not self._path:
+            return
+        saved = self._read()
+        for key, value in changes.items():
+            if value is None and key == "pending":
+                saved.pop(key, None)
+            else:
+                saved[key] = value
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        self._path.write_text(json.dumps(saved))
+        self._path.chmod(0o600)
+
     def _load_token(self) -> str | None:
-        if self._token is None and self._path and self._path.is_file():
-            try:
-                saved = json.loads(self._path.read_text())
-                self._token, self._chip = saved.get("identity"), saved.get("chip")
-            except (OSError, ValueError):
-                self._token = self._chip = None
+        if self._token is None:
+            saved = self._read()
+            self._token, self._chip = saved.get("identity"), saved.get("chip")
         return self._token
 
     def _save_token(self) -> None:
-        if not self._path:
-            return
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        self._path.write_text(json.dumps({"identity": self._token, "chip": self._chip}))
-        self._path.chmod(0o600)
+        self._write(identity=self._token, chip=self._chip)
 
-    async def _request(self, method: str, path: str, *, retry: bool = True, **kwargs: Any) -> dict[str, Any]:
+    async def _request(
+        self, method: str, path: str, *, retry: bool = True, bearer: Any = _OWN, **kwargs: Any
+    ) -> dict[str, Any]:
+        own = bearer is _OWN
+        token = self._token if own else bearer
         headers = {"Accept": "application/json"}
-        if self._token:
-            headers["Authorization"] = f"Bearer {self._token}"
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
         try:
             url = path if path.startswith("https://") else f"{SENTRY_URL}{path}"
             response = await self._http.request(method, url, headers=headers, **kwargs)
@@ -352,7 +398,7 @@ class Account:
             body = {}
         if response.status_code in {401, 403}:
             # The token expired or was revoked: refresh it once and retry.
-            if retry and self._token and path != "/chip":
+            if retry and own and self._token and path != "/chip":
                 await self._refresh_token()
                 return await self._request(method, path, retry=False, **kwargs)
             raise NotConnected
