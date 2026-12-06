@@ -85,6 +85,14 @@ class Card(BaseModel):
     )
 
 
+class LinkResult(BaseModel):
+    linked: bool = Field(description="True once the account is linked; cards then lists its library cards.")
+    code: str | None = Field(None, description="Setup code for the user to enter in Libby, when not linked yet.")
+    expires_in_seconds: int | None = Field(None, description="How long the code is valid.")
+    next_step: str | None = None
+    cards: list[Card] = Field(default_factory=list)
+
+
 class Loan(BaseModel):
     title_id: str
     title: str
