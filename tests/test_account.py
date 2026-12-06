@@ -162,9 +162,7 @@ async def test_a_fulfilled_code_copies_the_account_with_its_blessing(setup):
     def sync(request: httpx.Request) -> dict:
         return SYNC if state["blessed"] else {"result": "synchronized", "cards": []}
 
-    server, _, path = setup(
-        routes(**{"GET /chip/clone/code": code, "POST /chip/clone": clone, "GET /chip/sync": sync})
-    )
+    server, _, path = setup(routes(**{"GET /chip/clone/code": code, "POST /chip/clone": clone, "GET /chip/sync": sync}))
     await call(server, "connect_account")
     state["entered"] = True
     error, body = await call(server, "connect_account")
