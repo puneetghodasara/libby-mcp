@@ -64,7 +64,7 @@ def chip(request: httpx.Request) -> dict:
 def routes(**overrides: Any) -> dict[str, Any]:
     return {
         "POST /chip": chip,
-        "POST /chip/clone/code": {"result": "cloned"},
+        "POST /chip/clone/code": {"result": "blessed", "chip": "c1"},
         "GET /chip/sync": SYNC,
         "/v2/libraries": {"items": [{"websiteId": 100117, "preferredKey": "burnaby"}]},  # int here, str in sync
         "/v2/media/42": item("42", "Sapiens", type={"id": "audiobook"}),
@@ -103,9 +103,21 @@ async def test_connect_links_account_and_saves_token(setup):
     assert not error
     assert [(c["id"], c["library"]) for c in body["result"]] == [("111", "spl"), ("222", "burnaby")]
     clone = next(c for c in calls if c.url.path == "/chip/clone/code")
-    assert clone.content == b"code=12345678" and clone.headers["Authorization"] == "Bearer new+"
+    assert clone.content == b"code=12345678&role=primary" and clone.headers["Authorization"] == "Bearer new+"
+    assert not any(c.url.path == "/chip/clone" for c in calls)  # "blessed": already linked
     assert json.loads(path.read_text()) == {"identity": "new++", "chip": "c1"}
     assert path.stat().st_mode & 0o777 == 0o600
+
+
+async def test_connect_redeems_a_blessing(setup):
+    server, calls, _ = setup(
+        routes(**{"POST /chip/clone/code": {"result": "matched", "blessing": "b1"}, "POST /chip/clone": {}})
+    )
+    error, _ = await call(server, "connect_account", code="12345678")
+
+    assert not error
+    redeem = next(c for c in calls if c.url.path == "/chip/clone")
+    assert redeem.content == b"blessing=b1" and redeem.headers["Authorization"] == "Bearer new+"
 
 
 async def test_connect_rejects_bad_and_expired_codes(setup):

@@ -64,7 +64,11 @@ class Account:
             raise AccountError("A Libby setup code is 8 digits.")
         await self._refresh_token(new=True)
         try:
-            await self._request("POST", "/chip/clone/code", data={"code": code})
+            # Libby answers {"result": "blessed"} when this links the device directly, or with a
+            # one-time blessing that /chip/clone then redeems (the web app handles both).
+            matched = await self._request("POST", "/chip/clone/code", data={"code": code, "role": "primary"})
+            if blessing := matched.get("blessing"):
+                await self._request("POST", "/chip/clone", data={"blessing": blessing})
         except AccountError as exc:
             raise AccountError(
                 f"Libby didn't accept the setup code ({exc}); codes expire quickly. {CONNECT_HINT}"
